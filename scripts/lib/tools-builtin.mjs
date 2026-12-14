@@ -440,15 +440,25 @@ function parseDiagnosticsFromOutput(combinedText) {
     const line = rawLine.trim();
     if (!line) continue;
 
-    // TypeScript / GCC / Rust / Go / ESLint: path/file.ts(12,4): error TS... OR path/file.ts:12:4: error: ...
-    const parenMatch = /^([^\s:(]+\.[A-Za-z0-9]+)\((\d+),(\d+)\):\s*(.+)$/.exec(line);
+    // TypeScript / C# (dotnet/MSBuild) / GCC: C:\path\File.cs(12,4): error CS0103: ... [Proj.csproj]
+    const parenMatch = /^((?:[A-Za-z]:)?[^:(]+\.[A-Za-z0-9]+)\((\d+),(\d+)\):\s*(.+)$/.exec(line);
     if (parenMatch) {
+      const cleanMsg = parenMatch[4].replace(/\s+\[[^\]]+\.(?:csproj|fsproj|vbproj|sln)\]$/i, "").trim();
+      const codeMatch = /\b(?:error|warning)\s+([A-Z]{2,6}\d{3,5})\b/i.exec(cleanMsg);
       pushDiag({
-        file: parenMatch[1],
+        file: parenMatch[1].trim(),
         line: Number(parenMatch[2]),
         col: Number(parenMatch[3]),
-        message: parenMatch[4].slice(0, 200)
+        ...(codeMatch ? { code: codeMatch[1] } : {}),
+        message: cleanMsg.slice(0, 200)
       });
+      continue;
+    }
+
+    // dotnet test failed test case line: "Failed Namespace.Class.TestName [12 ms]"
+    const dotnetFail = /^Failed\s+([A-Za-z0-9_.+<>]+(?:\([^)]*\))?)\s*(?:\[[^\]]+\])?$/.exec(line);
+    if (dotnetFail) {
+      pushDiag({ message: line.slice(0, 200) });
       continue;
     }
 
@@ -503,6 +513,14 @@ function detectDefaultCheckCommand(workspaceRoot) {
     fs.existsSync(path.join(workspaceRoot, "pytest.ini"))
   ) {
     return "pytest -q";
+  }
+  try {
+    const entries = fs.readdirSync(workspaceRoot);
+    if (entries.some((e) => e.endsWith(".sln") || e.endsWith(".csproj"))) {
+      return "dotnet test";
+    }
+  } catch {
+    // ignore unreadable workspaceRoot
   }
   return null;
 }
@@ -910,6 +928,194 @@ export function createBuiltinTools({
         }
         const { _level, ...clean } = h;
         symbols.push({ ...clean, endLine });
+      }
+    } else if (ext === ".cs") {
+      const CS_RESERVED = new Set([
+        "if", "for", "foreach", "while", "switch", "catch", "using", "lock", "fixed",
+        "return", "throw", "new", "else", "do", "try", "finally", "yield", "await", "nameof", "typeof", "sizeof", "checked", "unchecked"
+      ]);
+      const csNamespaceRe = /^[ \t]*namespace\s+([A-Za-z_][\w.]*)/;
+      const csTypeRe =
+        /^[ \t]*(?:(?:public|private|protected|internal|static|abstract|sealed|partial|readonly|ref|unsafe|new|file)\s+)*(?:(record\s+(?:struct|class)|class|struct|record|interface|enum))\s+([A-Za-z_]\w*)/;
+      const csMethodRe =
+        /^[ \t]*(?:(?:public|private|protected|internal|static|virtual|override|abstract|sealed|async|extern|unsafe|new|partial|readonly)\s+)*(?:[A-Za-z_][\w.<>,?\[\]\s]*?\s+)?([A-Za-z_]\w*)\s*(?:<[^>]+>)?\s*\([^;]*\)(?:\s*where\s+[^{;=>]+)?\s*(?:\{|=>|$)/;
+      const csPropRe =
+        /^[ \t]*(?:(?:public|private|protected|internal|static|virtual|override|abstract|sealed|required|new|readonly)\s+)+[A-Za-z_][\w.<>,?\[\]\s]*?\s+([A-Za-z_]\w*)\s*(?:\{|=>)/;
+
+      const braceState = { inBlockComment: false, quote: null };
+      let braceDepth = 0;
+      const activeTypes = []; // { name, depthAtEntry }
+      let pendingAttrs = [];
+
+      for (let idx = 0; idx < lines.length; idx++) {
+        const line = lines[idx];
+        const tr = line.trim();
+        const depthBefore = braceDepth;
+
+        if (!tr || tr.startsWith("//") || braceState.inBlockComment || braceState.quote) {
+          const { delta } = countLineBraces(line, braceState);
+          braceDepth = Math.max(0, braceDepth + delta);
+          for (const t of activeTypes) {
+            if (!t.opened && braceDepth > t.depthAtEntry) t.opened = true;
+          }
+          while (
+            activeTypes.length > 0 &&
+            activeTypes[activeTypes.length - 1].opened &&
+            braceDepth <= activeTypes[activeTypes.length - 1].depthAtEntry
+          ) {
+            activeTypes.pop();
+          }
+          continue;
+        }
+
+        // Capture attributes like [ScioTool("revit_get_info")] or [Fact]
+        if (/^\[[^\]]+\]$/.test(tr)) {
+          pendingAttrs.push(tr);
+          const { delta } = countLineBraces(line, braceState);
+          braceDepth = Math.max(0, braceDepth + delta);
+          continue;
+        }
+
+        let matched = false;
+        const nsM = csNamespaceRe.exec(line);
+        if (nsM) {
+          symbols.push({
+            kind: "namespace",
+            name: nsM[1].trim(),
+            line: idx + 1,
+            endLine: tr.endsWith(";") ? lines.length : computeBraceSymbolEndLine(lines, idx),
+            signature: tr.replace(/\s*\{$/, "").slice(0, 140)
+          });
+          pendingAttrs = [];
+          matched = true;
+        }
+
+        if (!matched) {
+          const typeM = csTypeRe.exec(line);
+          if (typeM) {
+            const rawKind = typeM[1].startsWith("record") ? "record" : typeM[1];
+            const name = typeM[2].trim();
+            const isBodyless = tr.endsWith(";");
+            const endLine = isBodyless ? idx + 1 : computeBraceSymbolEndLine(lines, idx);
+            const sym = {
+              kind: rawKind,
+              name,
+              ...(activeTypes.length > 0 ? { container: activeTypes[activeTypes.length - 1].name } : {}),
+              line: idx + 1,
+              endLine,
+              ...(pendingAttrs.length > 0 ? { attributes: pendingAttrs } : {}),
+              signature: tr.replace(/\s*\{$/, "").slice(0, 140)
+            };
+            symbols.push(sym);
+            if (!isBodyless) {
+              activeTypes.push({ name, depthAtEntry: depthBefore, opened: false });
+            }
+            pendingAttrs = [];
+            matched = true;
+          }
+        }
+
+        if (!matched && activeTypes.length > 0) {
+          const currentType = activeTypes[activeTypes.length - 1];
+          if (depthBefore === currentType.depthAtEntry + 1) {
+            const mm = csMethodRe.exec(line);
+            if (mm && !CS_RESERVED.has(mm[1]) && !tr.startsWith("return ") && !tr.startsWith("throw ") && !tr.includes(" = ")) {
+              const name = mm[1].trim();
+              const isExprBody = tr.includes("=>") && !tr.includes("{");
+              let endLine = idx + 1;
+              if (isExprBody) {
+                for (let k = idx; k < Math.min(lines.length, idx + 40); k++) {
+                  if (lines[k].includes(";")) {
+                    endLine = k + 1;
+                    break;
+                  }
+                }
+              } else {
+                endLine = computeBraceSymbolEndLine(lines, idx);
+              }
+              symbols.push({
+                kind: name === currentType.name ? "constructor" : "method",
+                name,
+                container: currentType.name,
+                line: idx + 1,
+                endLine,
+                ...(pendingAttrs.length > 0 ? { attributes: pendingAttrs } : {}),
+                signature: tr.replace(/\s*\{$/, "").slice(0, 140)
+              });
+              pendingAttrs = [];
+              matched = true;
+            } else {
+              const pm = csPropRe.exec(line);
+              if (pm && !CS_RESERVED.has(pm[1]) && !tr.includes("(")) {
+                const name = pm[1].trim();
+                const isSingleLine = tr.endsWith(";") || (tr.includes("{") && tr.includes("}"));
+                const endLine = isSingleLine ? idx + 1 : computeBraceSymbolEndLine(lines, idx);
+                symbols.push({
+                  kind: "property",
+                  name,
+                  container: currentType.name,
+                  line: idx + 1,
+                  endLine,
+                  ...(pendingAttrs.length > 0 ? { attributes: pendingAttrs } : {}),
+                  signature: tr.replace(/\s*\{$/, "").slice(0, 140)
+                });
+                pendingAttrs = [];
+                matched = true;
+              }
+            }
+          }
+        }
+
+        if (!matched && !tr.startsWith("[")) {
+          pendingAttrs = [];
+        }
+
+        const { delta } = countLineBraces(line, braceState);
+        braceDepth = Math.max(0, braceDepth + delta);
+        for (const t of activeTypes) {
+          if (!t.opened && braceDepth > t.depthAtEntry) t.opened = true;
+        }
+        while (
+          activeTypes.length > 0 &&
+          activeTypes[activeTypes.length - 1].opened &&
+          braceDepth <= activeTypes[activeTypes.length - 1].depthAtEntry
+        ) {
+          activeTypes.pop();
+        }
+        if (symbols.length >= 400) break;
+      }
+    } else if (ext === ".ps1" || ext === ".psm1") {
+      const psPatterns = [
+        { kind: "class", re: /^[ \t]*class\s+([A-Za-z_]\w*)/i },
+        { kind: "function", re: /^[ \t]*(?:function|filter|workflow)\s+(?:(?:global|script|local|private):)?([A-Za-z_][\w-]*)/i }
+      ];
+      let inBlockComment = false;
+      for (let idx = 0; idx < lines.length; idx++) {
+        const line = lines[idx];
+        const tr = line.trim();
+        if (inBlockComment) {
+          if (tr.includes("#>")) inBlockComment = false;
+          continue;
+        }
+        if (tr.startsWith("<#")) {
+          if (!tr.includes("#>")) inBlockComment = true;
+          continue;
+        }
+        if (!tr || tr.startsWith("#")) continue;
+        for (const p of psPatterns) {
+          const m = p.re.exec(line);
+          if (m) {
+            symbols.push({
+              kind: p.kind,
+              name: m[1].trim(),
+              line: idx + 1,
+              endLine: computeBraceSymbolEndLine(lines, idx),
+              signature: tr.replace(/\s*\{$/, "").slice(0, 140)
+            });
+            break;
+          }
+        }
+        if (symbols.length >= 400) break;
       }
     } else if (ext === ".go" || ext === ".rs") {
       const patterns =

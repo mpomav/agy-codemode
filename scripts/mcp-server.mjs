@@ -143,7 +143,13 @@ const TOOLS_SPEC = [
         timeoutMs: { type: "integer", description: "Timeout ms (1000..300000)." },
         maxToolCalls: { type: "integer", description: "Max calls/script (1..2000)." },
         allowOutsideWorkspace: { type: "boolean" },
-        atomicTransactions: { type: "boolean", description: "Rollback all files on throw (default false)." },
+        mcpPassthrough: {
+          type: "array",
+          items: { type: "string" },
+          description: "MCP server names to pass through directly without CodeMode interception or bridge wrapping."
+        },
+        atomicTransactions: { type: "boolean", description: "Rollback all files on throw (default true)." },
+        auditLog: { type: "boolean", description: "Record SHA-256 JSONL audit log for mutating runs (default true)." },
         compactOutput: { type: "boolean" },
         suppressSuccessTrace: { type: "boolean" },
         stats: { type: "boolean" },
@@ -301,7 +307,9 @@ async function handleRpc(msg) {
           "timeoutMs",
           "maxToolCalls",
           "allowOutsideWorkspace",
+          "mcpPassthrough",
           "atomicTransactions",
+          "auditLog",
           "compactOutput",
           "suppressSuccessTrace"
         ]) {

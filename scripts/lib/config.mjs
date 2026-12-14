@@ -15,10 +15,12 @@ export const DEFAULT_CONFIG = Object.freeze({
   maxStateBytes: 1_048_576,
   allowOutsideWorkspace: false,
   strictBlockMcp: true,
+  mcpPassthrough: Object.freeze(["scio-revit"]),
   streakThreshold: 2,
   compactOutput: true,
   suppressSuccessTrace: true,
-  atomicTransactions: false,
+  atomicTransactions: true,
+  auditLog: true,
   enableFileCache: true,
   mcpIdleTimeoutMs: 300_000,
   autoAnnotateDesktopTitle: true
@@ -134,6 +136,43 @@ function readJsonSafe(filePath) {
   }
 }
 
+export function normalizeMcpPassthrough(value) {
+  if (!Array.isArray(value)) return [];
+  const out = [];
+  const seen = new Set();
+  for (const raw of value) {
+    if (typeof raw !== "string") continue;
+    const trimmed = raw.trim();
+    if (!trimmed) continue;
+    const key = trimmed.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(trimmed);
+  }
+  return out;
+}
+
+export function isPassthroughMcpServer(serverName, toolName, passthroughList) {
+  const list = normalizeMcpPassthrough(passthroughList);
+  if (list.length === 0) return false;
+  const normServer = typeof serverName === "string" ? serverName.trim().toLowerCase() : "";
+  const normTool = typeof toolName === "string" ? toolName.trim().toLowerCase() : "";
+  for (const entry of list) {
+    const low = entry.toLowerCase();
+    const underscore = low.replace(/-/g, "_");
+    if (normServer && (normServer === low || normServer === underscore || normServer.replace(/-/g, "_") === underscore)) {
+      return true;
+    }
+    if (
+      normTool &&
+      (normTool.startsWith(`mcp_${low}_`) || normTool.startsWith(`mcp_${underscore}_`))
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
 export function loadConfig({ workspaceRoot, dataDir } = {}) {
   const root = resolveWorkspaceRoot(workspaceRoot);
   const globalPath = getGlobalConfigPath();
@@ -163,6 +202,11 @@ export function loadConfig({ workspaceRoot, dataDir } = {}) {
   }
   if (process.env.CODEMODE_ALLOW_OUTSIDE_WORKSPACE === "1") {
     merged.allowOutsideWorkspace = true;
+  }
+  merged.mcpPassthrough = normalizeMcpPassthrough(merged.mcpPassthrough);
+  if (typeof process.env.CODEMODE_MCP_PASSTHROUGH === "string") {
+    const envList = process.env.CODEMODE_MCP_PASSTHROUGH.split(",");
+    merged.mcpPassthrough = normalizeMcpPassthrough(envList);
   }
 
   return {
@@ -252,12 +296,16 @@ export function saveConfig(updates, { scope = "workspace", workspaceRoot, dataDi
     "compactOutput",
     "suppressSuccessTrace",
     "atomicTransactions",
+    "auditLog",
     "enableFileCache",
     "autoAnnotateDesktopTitle"
   ]) {
     if (typeof updates[boolKey] === "boolean") {
       next[boolKey] = updates[boolKey];
     }
+  }
+  if (Array.isArray(updates.mcpPassthrough)) {
+    next.mcpPassthrough = normalizeMcpPassthrough(updates.mcpPassthrough);
   }
 
   fs.mkdirSync(path.dirname(targetPath), { recursive: true });

@@ -3,6 +3,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { isPassthroughMcpServer } from "./config.mjs";
 
 function toJsIdentifier(name) {
   const cleaned = String(name).replace(/[^A-Za-z0-9_$]/g, "_");
@@ -476,11 +477,12 @@ class HttpMcpClient {
 }
 
 export class McpBridge {
-  constructor({ workspaceRoot, selfScriptPath, dataDir, idleTimeoutMs = 300_000, onTrace } = {}) {
+  constructor({ workspaceRoot, selfScriptPath, dataDir, idleTimeoutMs = 300_000, mcpPassthrough = [], onTrace } = {}) {
     this.workspaceRoot = workspaceRoot || process.cwd();
     this.selfScriptPath = selfScriptPath ? path.resolve(selfScriptPath) : "";
     this.dataDir = dataDir || null;
     this.idleTimeoutMs = idleTimeoutMs;
+    this.mcpPassthrough = Array.isArray(mcpPassthrough) ? mcpPassthrough : [];
     this.onTrace = onTrace;
     this.clients = new Map(); // poolKey -> client
     this.cachedTools = new Map(); // serverKey -> tools[]
@@ -520,6 +522,12 @@ export class McpBridge {
         if (entry.disabled === true) continue;
         const fullKey = prefix ? `${prefix}_${rawKey}` : rawKey;
         if (fullKey === "codemode_runtime" || rawKey === "codemode_runtime") continue;
+        if (
+          isPassthroughMcpServer(fullKey, null, this.mcpPassthrough) ||
+          isPassthroughMcpServer(rawKey, null, this.mcpPassthrough)
+        ) {
+          continue;
+        }
 
         const argsJoined = Array.isArray(entry.args) ? entry.args.join(" ") : "";
         if (argsJoined.includes("codemode") && argsJoined.includes("mcp-server.mjs")) {

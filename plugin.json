@@ -5,11 +5,11 @@
   "version": "2.1.0",
   "description": "Token-first 1x CodeMode runtime for Google Antigravity with symbol-sliced reads, declarative multi-file batching, smart test diagnostics, atomic rollback, and zero-dup MCP pooling.",
   "logo": "assets/logo.svg",
-  "repository": "https://github.com/danzerzine/agy-codemode",
+  "repository": "https://github.com/mpomav/agy-codemode",
   "suggestedPrompts": [
-    "Проанализируй архитектуру проекта через inspect (glob + outline + readSymbol) за один ход",
-    "Проведи транзакционный рефакторинг по репозиторию через batchEdit + check в один вызов execute",
-    "Покажи статистику экономии токенов и индекс доступных MCP-инструментов CodeMode"
+    "Analiza la arquitectura del proyecto con inspect (glob + outline + readSymbol) en un solo turno",
+    "Aplica un refactor multi-archivo con batchEdit y verifica con check en una llamada execute",
+    "Muestra las estadísticas de ahorro de tokens y el índice de herramientas MCP de CodeMode"
   ],
   "author": {
     "name": "CodeMode Contributors",

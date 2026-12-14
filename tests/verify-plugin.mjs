@@ -100,7 +100,7 @@ async function testManifestAndStructure() {
   for (const d of fs.readdirSync(skillsDir, { withFileTypes: true })) {
     if (!d.isDirectory()) continue;
     const skillMd = fs.readFileSync(path.join(skillsDir, d.name, "SKILL.md"), "utf8");
-    const m = /^---\n([\s\S]*?)\n---/.exec(skillMd);
+    const m = /^---\r?\n([\s\S]*?)\r?\n---/.exec(skillMd);
     assert.ok(m, `SKILL.md in ${d.name} must have YAML frontmatter`);
     assert.ok(m[1].includes(`name: ${d.name}`), `SKILL.md name must match directory ${d.name}`);
   }
@@ -1582,6 +1582,215 @@ async function testModelFriendlyReturnShapes() {
   }
 }
 
+async function testMcpPassthroughAndSyncScript() {
+  const tmpWs = fs.mkdtempSync(path.join(os.tmpdir(), "cm-pass-test-"));
+  const tmpPluginTarget = fs.mkdtempSync(path.join(os.tmpdir(), "cm-sync-target-"));
+  try {
+    fs.mkdirSync(path.join(tmpWs, ".agents"), { recursive: true });
+    fs.writeFileSync(
+      path.join(tmpWs, ".agents", "codemode.json"),
+      JSON.stringify({ mode: "strict", strictBlockMcp: true, mcpPassthrough: ["scio-revit", "custom-desktop"] }, null, 2),
+      "utf8"
+    );
+
+    const hookScript = path.join(pluginRoot, "scripts", "hooks-handler.mjs");
+    const runHook = (phase, payload) => {
+      const res = spawnSync(process.execPath, [hookScript, phase], {
+        input: JSON.stringify(payload),
+        encoding: "utf8",
+        env: { ...process.env, CODEMODE_MODE: "" }
+      });
+      assert.equal(res.status, 0, res.stderr || res.stdout);
+      return JSON.parse((res.stdout || "{}").trim() || "{}");
+    };
+
+    const convId = `pass-conv-${Date.now()}`;
+    // Passthrough MCP server via call_mcp_tool must be allowed even in strict mode
+    const allowCall = runHook("pre-tool", {
+      conversationId: convId,
+      workspacePaths: [tmpWs],
+      toolCall: {
+        name: "call_mcp_tool",
+        args: { ServerName: "scio-revit", ToolName: "scio_code_mode", Arguments: {} }
+      }
+    });
+    assert.equal(allowCall.decision, "allow", "scio-revit call_mcp_tool must pass through in strict mode");
+
+    // Direct mcp_<server>_<tool> form for passthrough server must also be allowed
+    const allowDirect = runHook("pre-tool", {
+      conversationId: convId,
+      workspacePaths: [tmpWs],
+      toolCall: { name: "mcp_custom_desktop_ping", args: {} }
+    });
+    assert.equal(allowDirect.decision, "allow", "custom-desktop direct MCP tool must pass through");
+
+    // Non-passthrough MCP server must still be blocked in strict mode
+    const denyOther = runHook("pre-tool", {
+      conversationId: convId,
+      workspacePaths: [tmpWs],
+      toolCall: {
+        name: "call_mcp_tool",
+        args: { ServerName: "other-mcp", ToolName: "do_thing", Arguments: {} }
+      }
+    });
+    assert.equal(denyOther.decision, "deny", "non-passthrough MCP server must still be blocked in strict mode");
+
+    // McpBridge.discoverServerSpecs() must skip passthrough servers
+    const fakeMcpCfg = path.join(tmpWs, "fake-mcp.json");
+    fs.writeFileSync(
+      fakeMcpCfg,
+      JSON.stringify({
+        mcpServers: {
+          "scio-revit": { command: process.execPath, args: ["-e", "process.exit(0)"] },
+          "regular-mcp": { command: process.execPath, args: ["-e", "process.exit(0)"] }
+        }
+      }),
+      "utf8"
+    );
+    const prevIso = process.env.CODEMODE_ISOLATE_MCP_CONFIG;
+    const prevCfg = process.env.CODEMODE_MCP_CONFIG;
+    try {
+      process.env.CODEMODE_ISOLATE_MCP_CONFIG = "1";
+      process.env.CODEMODE_MCP_CONFIG = fakeMcpCfg;
+      const bridge = new McpBridge({
+        workspaceRoot: tmpWs,
+        mcpPassthrough: ["scio-revit"]
+      });
+      const specs = bridge.discoverServerSpecs();
+      assert.equal(specs.has("scio-revit"), false, "McpBridge must exclude passthrough server scio-revit");
+      assert.equal(specs.has("regular-mcp"), true, "McpBridge must keep non-passthrough servers");
+    } finally {
+      if (prevIso === undefined) delete process.env.CODEMODE_ISOLATE_MCP_CONFIG;
+      else process.env.CODEMODE_ISOLATE_MCP_CONFIG = prevIso;
+      if (prevCfg === undefined) delete process.env.CODEMODE_MCP_CONFIG;
+      else process.env.CODEMODE_MCP_CONFIG = prevCfg;
+    }
+
+    // Cross-platform sync-plugin.mjs must sync and pass --check
+    const syncScript = path.join(pluginRoot, "scripts", "sync-plugin.mjs");
+    const syncRun = spawnSync(process.execPath, [syncScript, "--target", tmpPluginTarget], { encoding: "utf8" });
+    assert.equal(syncRun.status, 0, syncRun.stderr || syncRun.stdout);
+    const checkRun = spawnSync(process.execPath, [syncScript, "--check", "--target", tmpPluginTarget], { encoding: "utf8" });
+    assert.equal(checkRun.status, 0, checkRun.stderr || checkRun.stdout);
+
+    logPass("mcpPassthrough (hooks + McpBridge) and cross-platform sync-plugin.mjs");
+  } finally {
+    rmTempDir(tmpWs);
+    rmTempDir(tmpPluginTarget);
+  }
+}
+
+async function testCSharpPowerShellAndAuditTransactionDefaults() {
+  const tmpWs = fs.mkdtempSync(path.join(os.tmpdir(), "cm-cs-ps-test-"));
+  const tmpData = fs.mkdtempSync(path.join(os.tmpdir(), "cm-cs-ps-data-"));
+  try {
+    fs.writeFileSync(
+      path.join(tmpWs, "RevitTool.cs"),
+      [
+        "namespace Scio.Revit.Tools;",
+        "",
+        "public class WallInspector",
+        "{",
+        "    public string CategoryName { get; set; }",
+        "",
+        "    [ScioTool(\"revit_count_walls\")]",
+        "    public async Task<int> CountWallsAsync(string levelName)",
+        "    {",
+        "        return 42;",
+        "    }",
+        "}",
+        ""
+      ].join("\n"),
+      "utf8"
+    );
+
+    fs.writeFileSync(
+      path.join(tmpWs, "build-all.ps1"),
+      [
+        "<#",
+        "  Build helper",
+        "#>",
+        "function Invoke-ScioBuild {",
+        "  param([string]$Config = 'Release')",
+        "  Write-Host $Config",
+        "}",
+        ""
+      ].join("\n"),
+      "utf8"
+    );
+
+    fs.writeFileSync(path.join(tmpWs, "target.txt"), "v1\n", "utf8");
+
+    const engine = new CodeModeEngine({ dataDir: tmpData });
+
+    // 1. C# & PowerShell outline + readSymbol + dotnet diagnostic parser
+    const inspectRes = await engine.execute({
+      title: "Inspect C# and PowerShell symbols",
+      cwd: tmpWs,
+      code: `
+        const csOut = await outline("RevitTool.cs");
+        const csMethod = await readSymbol("RevitTool.cs", "WallInspector.CountWallsAsync");
+        const psOut = await outline("build-all.ps1");
+        const psFn = await readSymbol("build-all.ps1", "Invoke-ScioBuild");
+        const fakeDotnet = await check(\`node -e "console.log('C:\\\\PROG\\\\sutra\\\\RevitTool.cs(10,9): error CS0103: Missing symbol [C:\\\\PROG\\\\sutra\\\\Scio.csproj]'); process.exit(1)"\`);
+        return { csOut, csMethod, psOut, psFn, fakeDotnet };
+      `
+    });
+    assert.equal(inspectRes.isError, false, inspectRes.formatted);
+    const { csOut, csMethod, psOut, psFn, fakeDotnet } = inspectRes.result;
+    assert.ok(csOut.symbols.some((s) => s.kind === "class" && s.name === "WallInspector"), "C# class detected");
+    assert.ok(csOut.symbols.some((s) => s.kind === "property" && s.name === "CategoryName"), "C# property detected");
+    const methodSym = csOut.symbols.find((s) => s.kind === "method" && s.name === "CountWallsAsync");
+    assert.ok(methodSym, "C# method detected");
+    assert.equal(methodSym.container, "WallInspector");
+    assert.deepEqual(methodSym.attributes, ['[ScioTool("revit_count_walls")]']);
+    assert.match(csMethod.content, /CountWallsAsync/);
+
+    assert.ok(psOut.symbols.some((s) => s.kind === "function" && s.name === "Invoke-ScioBuild"), "PS1 function detected");
+    assert.match(psFn.content, /Invoke-ScioBuild/);
+
+    assert.equal(fakeDotnet.ok, false);
+    assert.ok(fakeDotnet.diagnostics.length >= 1, "dotnet Windows path diagnostic parsed");
+    assert.equal(fakeDotnet.diagnostics[0].line, 10);
+    assert.equal(fakeDotnet.diagnostics[0].code, "CS0103");
+
+    // 2. atomicTransactions defaults to true (rolls back without explicit atomic: true) + writes audit.jsonl
+    const failTx = await engine.execute({
+      title: "Default atomic rollback test",
+      cwd: tmpWs,
+      code: `
+        await edit({ path: "target.txt", oldString: "v1", newString: "v2" });
+        throw new Error("boom");
+      `
+    });
+    assert.equal(failTx.isError, true);
+    assert.equal(fs.readFileSync(path.join(tmpWs, "target.txt"), "utf8"), "v1\n", "must auto-rollback by default");
+    assert.equal(failTx.rolledBackFiles.length, 1);
+
+    const okTx = await engine.execute({
+      title: "Committed edit for audit log",
+      cwd: tmpWs,
+      code: `await edit({ path: "target.txt", oldString: "v1", newString: "v2" }); return "ok";`
+    });
+    assert.equal(okTx.isError, false, okTx.formatted);
+
+    const auditPath = engine.getAuditLogPath();
+    assert.ok(fs.existsSync(auditPath), "audit.jsonl must exist");
+    const auditLines = fs.readFileSync(auditPath, "utf8").trim().split(/\r?\n/).map((l) => JSON.parse(l));
+    assert.equal(auditLines.length, 2);
+    assert.equal(auditLines[0].ok, false);
+    assert.equal(auditLines[0].rolledBackFiles.length, 1);
+    assert.equal(auditLines[1].ok, true);
+    assert.equal(auditLines[1].files[0].path, "target.txt");
+    assert.notEqual(auditLines[1].files[0].beforeSha256, auditLines[1].files[0].afterSha256);
+
+    logPass("C#/PowerShell outline+readSymbol, dotnet diagnostics, default atomicTransactions, and SHA-256 audit log");
+  } finally {
+    rmTempDir(tmpWs);
+    rmTempDir(tmpData);
+  }
+}
+
 console.log("Running Antigravity CodeMode v2.0 plugin verification suite...");
 await testManifestAndStructure();
 await testSandboxIsolationAndTypeScript();
@@ -1599,4 +1808,6 @@ await testUtf8HeadTailElisionTraceCompressionAndCli();
 await testRunnerConsolidationAndLegacyAliasCompatibility();
 await testTokenOptimizationsAndSerenaReadOnlyInspect();
 await testModelFriendlyReturnShapes();
+await testMcpPassthroughAndSyncScript();
+await testCSharpPowerShellAndAuditTransactionDefaults();
 console.log("All checks passed!");

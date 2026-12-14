@@ -560,6 +560,76 @@ export class CodeModeEngine {
     return path.join(this._effectiveDataDir(), "telemetry.json");
   }
 
+  getAuditLogPath() {
+    return path.join(this._effectiveDataDir(), "audit.jsonl");
+  }
+
+  _hashBuffer(buf) {
+    if (!buf) return null;
+    return crypto.createHash("sha256").update(buf).digest("hex").slice(0, 16);
+  }
+
+  _appendAuditEntry({
+    enabled,
+    title,
+    kind,
+    ok,
+    dryRun,
+    workspaceRoot,
+    sessionId,
+    durationMs,
+    callCount,
+    rolledBackFiles = [],
+    trace = [],
+    journal,
+    error = null
+  }) {
+    if (!enabled) return;
+    const files = [];
+    if (journal && journal.snapshots) {
+      for (const [absPath, snap] of journal.snapshots.entries()) {
+        const rel = path.relative(workspaceRoot, absPath).replace(/\\/g, "/") || path.basename(absPath);
+        const afterBuf = rolledBackFiles.length > 0 ? snap.buffer : journal.writtenBuffers?.get(absPath) || null;
+        files.push({
+          path: rel,
+          existed: Boolean(snap.existed),
+          beforeSha256: snap.existed ? this._hashBuffer(snap.buffer) : null,
+          afterSha256: this._hashBuffer(afterBuf)
+        });
+      }
+    }
+    const commands = trace
+      .filter((t) => t && (t.tool === "shell" || t.tool === "check"))
+      .map((t) => ({ tool: t.tool, command: t.args?.command || t.args?.cmd || "" }));
+
+    if (files.length === 0 && commands.length === 0 && rolledBackFiles.length === 0) {
+      return;
+    }
+
+    const entry = {
+      ts: new Date().toISOString(),
+      sessionId,
+      kind,
+      title: title || null,
+      workspaceRoot,
+      ok: Boolean(ok),
+      dryRun: Boolean(dryRun),
+      durationMs,
+      callCount,
+      files,
+      commands,
+      ...(rolledBackFiles.length > 0 ? { rolledBackFiles } : {}),
+      ...(error ? { error: String(error).slice(0, 300) } : {})
+    };
+    try {
+      const fp = this.getAuditLogPath();
+      fs.mkdirSync(path.dirname(fp), { recursive: true });
+      fs.appendFileSync(fp, JSON.stringify(entry) + "\n", "utf8");
+    } catch {
+      // ignore read-only dataDir
+    }
+  }
+
   _liveFeedPath() {
     return path.join(this._effectiveDataDir(), "live-activity.jsonl");
   }
@@ -664,6 +734,7 @@ export class CodeModeEngine {
     }
     if ((namespace === "all" || namespace === "mcp") && this.mcpBridge) {
       this.mcpBridge.workspaceRoot = paths.workspaceRoot;
+      this.mcpBridge.mcpPassthrough = config.mcpPassthrough || [];
       const mcpItems = await this.mcpBridge.catalog({ connectAll: true, refresh, summaryOnly });
       items.push(...mcpItems);
     }
@@ -772,6 +843,7 @@ export class CodeModeEngine {
     if (this.mcpBridge) {
       this.mcpBridge.workspaceRoot = paths.workspaceRoot;
       this.mcpBridge.idleTimeoutMs = config.mcpIdleTimeoutMs;
+      this.mcpBridge.mcpPassthrough = config.mcpPassthrough || [];
     }
 
     const READ_ONLY_BLOCKED_BUILTINS = new Set([
@@ -1043,6 +1115,19 @@ ${jsBody}
         cacheHits: builtins.activity.cacheHits,
         rolledBack: false
       });
+      this._appendAuditEntry({
+        enabled: config.auditLog !== false,
+        title,
+        kind,
+        ok: true,
+        dryRun,
+        workspaceRoot: paths.workspaceRoot,
+        sessionId: resolvedSessionId,
+        durationMs,
+        callCount,
+        trace,
+        journal: builtins.journal
+      });
       this.appendLiveEvent({
         phase: "done",
         title: title || null,
@@ -1114,6 +1199,21 @@ ${jsBody}
         fuzzyMatches: builtins.activity.fuzzyMatches,
         cacheHits: builtins.activity.cacheHits,
         rolledBack: rolledBackFiles.length > 0
+      });
+      this._appendAuditEntry({
+        enabled: config.auditLog !== false,
+        title,
+        kind,
+        ok: false,
+        dryRun,
+        workspaceRoot: paths.workspaceRoot,
+        sessionId: resolvedSessionId,
+        durationMs,
+        callCount,
+        rolledBackFiles,
+        trace,
+        journal: builtins.journal,
+        error: errMsg
       });
       this.appendLiveEvent({
         phase: "done",

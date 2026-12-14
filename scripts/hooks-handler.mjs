@@ -2,7 +2,12 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { getRuntimeTempDir, loadConfig, recordLastWorkspaceHint } from "./lib/config.mjs";
+import {
+  getRuntimeTempDir,
+  isPassthroughMcpServer,
+  loadConfig,
+  recordLastWorkspaceHint
+} from "./lib/config.mjs";
 
 const READ_ONLY_BUILTIN_TOOLS = new Set([
   "view_file",
@@ -83,8 +88,11 @@ function unwrapCallMcpTool(toolName, toolArgs) {
   return { isCallMcpWrapper: true, serverName, effectiveToolName, effectiveArgs: nestedArgs };
 }
 
-function isWrappedTool(toolName, strictBlockMcp, serverName = null) {
+function isWrappedTool(toolName, strictBlockMcp, serverName = null, mcpPassthrough = []) {
   if (!toolName || isCodemodeOwnTool(toolName)) return false;
+  if (isPassthroughMcpServer(serverName, toolName, mcpPassthrough)) {
+    return false;
+  }
   if (READ_ONLY_BUILTIN_TOOLS.has(toolName) || MUTATING_BUILTIN_TOOLS.has(toolName)) {
     return true;
   }
@@ -414,7 +422,10 @@ if (import.meta.url === `file://${process.argv[1]}` || process.argv[1]?.endsWith
     }
 
     // 3. Strict mode enforcement with automatic relaxation for read-only / MCP-less subagents
-    if (config.mode === "strict" && isWrappedTool(toolName, config.strictBlockMcp, serverName)) {
+    if (
+      config.mode === "strict" &&
+      isWrappedTool(toolName, config.strictBlockMcp, serverName, config.mcpPassthrough)
+    ) {
       const isReadOnlyTool = READ_ONLY_BUILTIN_TOOLS.has(toolName);
 
       if (isReadOnlyTool) {
@@ -482,7 +493,10 @@ if (import.meta.url === `file://${process.argv[1]}` || process.argv[1]?.endsWith
       tracker.readStreak = 0;
       tracker.mutatingStreak = 0;
       writeTracker(convId, tracker);
-    } else if ((config.mode === "smart" || config.mode === "hybrid") && isWrappedTool(toolName, true, serverName)) {
+    } else if (
+      (config.mode === "smart" || config.mode === "hybrid") &&
+      isWrappedTool(toolName, true, serverName, config.mcpPassthrough)
+    ) {
       tracker.streak = (tracker.streak || 0) + 1;
       if (READ_ONLY_BUILTIN_TOOLS.has(toolName)) {
         tracker.readStreak = (tracker.readStreak || 0) + 1;
