@@ -1784,7 +1784,16 @@ async function testCSharpPowerShellAndAuditTransactionDefaults() {
     assert.equal(auditLines[1].files[0].path, "target.txt");
     assert.notEqual(auditLines[1].files[0].beforeSha256, auditLines[1].files[0].afterSha256);
 
-    logPass("C#/PowerShell outline+readSymbol, dotnet diagnostics, default atomicTransactions, and SHA-256 audit log");
+    // 3. CLI audit subcommand reads audit.jsonl cleanly
+    const cliAudit = spawnSync(process.execPath, [path.join(pluginRoot, "scripts", "cli.mjs"), "audit", "--json"], {
+      encoding: "utf8",
+      env: { ...process.env, PLUGIN_DATA: tmpData }
+    });
+    assert.equal(cliAudit.status, 0, cliAudit.stderr || cliAudit.stdout);
+    const cliAuditParsed = JSON.parse(cliAudit.stdout);
+    assert.equal(cliAuditParsed.length, 2);
+
+    logPass("C#/PowerShell outline+readSymbol, dotnet diagnostics, default atomicTransactions, and SHA-256 audit log + CLI");
   } finally {
     rmTempDir(tmpWs);
     rmTempDir(tmpData);

@@ -34,6 +34,8 @@ function printHelp() {
 Usage:
   node scripts/cli.mjs doctor            Verify Node, ripgrep, git, configs & upstream MCP servers
   node scripts/cli.mjs stats [--reset]   Show cumulative sandbox vs context token savings
+  node scripts/cli.mjs audit [--limit N] [--json]
+                                         Show recent SHA-256 audit log entries
   node scripts/cli.mjs watch             Live real-time HUD of Desktop CodeMode file & shell actions
   node scripts/cli.mjs mode <mode> [--global]
                                          Set mode: hybrid | strict | smart | off
@@ -58,6 +60,7 @@ if (subcmd === "doctor") {
   const bridge = new McpBridge({
     workspaceRoot: paths.workspaceRoot,
     selfScriptPath: path.join(__dirname, "mcp-server.mjs"),
+    mcpPassthrough: config.mcpPassthrough,
     dataDir
   });
   const mcpSpecs = bridge.discoverServerSpecs();
@@ -71,6 +74,7 @@ if (subcmd === "doctor") {
   console.log(`  Workspace Root  : ${paths.workspaceRoot}`);
   console.log(`  Active Config   : ${paths.activeSource} (mode=${config.mode}, readBudget=${config.hybridReadBudget}, editBudget=${config.hybridEditBudget}, maxOut=${config.maxOutputBytes}B)`);
   console.log(`  Discovered MCPs : ${mcpSpecs.size === 0 ? "(none)" : [...mcpSpecs.keys()].join(", ")}`);
+  console.log(`  Passthrough MCPs: ${(config.mcpPassthrough || []).length === 0 ? "(none)" : config.mcpPassthrough.join(", ")}`);
   process.exit(0);
 }
 
@@ -97,6 +101,46 @@ if (subcmd === "stats") {
   console.log(`  Mtime Cache Hits    : ${s.cacheHits}`);
   console.log(`  Atomic Rollbacks    : ${s.rollbacks}`);
   if (s.updatedAt) console.log(`  Last Run            : ${s.updatedAt}`);
+  process.exit(0);
+}
+
+if (subcmd === "audit") {
+  const engine = new CodeModeEngine({ dataDir });
+  const auditPath = engine.getAuditLogPath();
+  const limitIdx = args.indexOf("--limit");
+  const limit = limitIdx !== -1 && args[limitIdx + 1] ? Math.max(1, Number(args[limitIdx + 1]) || 15) : 15;
+  const asJson = args.includes("--json");
+
+  if (!fs.existsSync(auditPath)) {
+    console.log(asJson ? "[]" : `No audit log entries yet (${auditPath}).`);
+    process.exit(0);
+  }
+  const lines = fs.readFileSync(auditPath, "utf8").trim().split(/\r?\n/).filter(Boolean);
+  const parsed = lines.slice(-limit).map((l) => {
+    try {
+      return JSON.parse(l);
+    } catch {
+      return null;
+    }
+  }).filter(Boolean);
+
+  if (asJson) {
+    console.log(JSON.stringify(parsed, null, 2));
+    process.exit(0);
+  }
+
+  console.log(`=== agy-codemode Audit Log (last ${parsed.length} of ${lines.length}) ===`);
+  console.log(`  File: ${auditPath}`);
+  for (const e of parsed) {
+    const status = e.rolledBackFiles?.length ? "ROLLBACK" : e.ok ? "OK" : "FAIL";
+    const filesStr = (e.files || [])
+      .map((f) => `${f.path} [${f.beforeSha256 || "new"}->${f.afterSha256 || "del"}]`)
+      .join(", ");
+    const cmdsStr = (e.commands || []).map((c) => c.command).filter(Boolean).join("; ");
+    console.log(`  [${e.ts?.slice(0, 19) || ""}] [${status}] ${e.title || "(untitled)"} (${e.durationMs}ms)`);
+    if (filesStr) console.log(`    files: ${filesStr}`);
+    if (cmdsStr) console.log(`    cmds : ${cmdsStr}`);
+  }
   process.exit(0);
 }
 

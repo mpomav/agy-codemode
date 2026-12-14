@@ -866,7 +866,7 @@ export class CodeModeEngine {
     const isSafeInspectCheckCmd = (cmd) => {
       const s = stripSafeCd(cmd);
       if (!s) return false;
-      return /^(?:pytest|python3?\s+-m\s+(?:unittest|pytest)|npm\s+(?:test|run\s+(?:lint|test|typecheck|check))|bun\s+test|vitest|jest|ruff\s+(?:check|format\s+--check)|just\s+(?:lint|test|check)|tsc\s+--noEmit|go\s+(?:test|vet)|golangci-lint|cargo\s+(?:test|check|clippy)|mypy|flake8|eslint|node\s+(?:--test|tests\/))(?:\s|$)/.test(s);
+      return /^(?:pytest|python3?\s+-m\s+(?:unittest|pytest)|npm\s+(?:test|run\s+(?:lint|test|typecheck|check))|bun\s+test|vitest|jest|ruff\s+(?:check|format\s+--check)|just\s+(?:lint|test|check)|tsc\s+--noEmit|go\s+(?:test|vet)|golangci-lint|cargo\s+(?:test|check|clippy)|dotnet\s+(?:test|build|format\s+--verify-no-changes)|mypy|flake8|eslint|node\s+(?:--test|tests\/))(?:\s|$)/.test(s);
     };
     const isSafeInspectShellCmd = (cmd) => {
       const s = stripSafeCd(cmd);
